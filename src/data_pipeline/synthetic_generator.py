@@ -44,11 +44,11 @@ import pandas as pd
 try:
     from sdv.metadata import SingleTableMetadata
     from sdv.single_table import CTGANSynthesizer
-except ImportError as exc:  # pragma: no cover - surfaced at runtime
-    raise ImportError(
-        "The 'sdv' package is required for SyntheticCohortGenerator. "
-        "Install it with `pip install sdv`."
-    ) from exc
+    HAS_SDV = True
+except ImportError:
+    SingleTableMetadata = None  # type: ignore
+    CTGANSynthesizer = None  # type: ignore
+    HAS_SDV = False
 
 
 LOGGER = logging.getLogger(__name__)
@@ -409,6 +409,11 @@ class SyntheticCohortGenerator:
         SyntheticGeneratorError
             If no training data is available or fitting fails.
         """
+        if not HAS_SDV:
+            raise ImportError(
+                "The 'sdv' package is required for SyntheticCohortGenerator. "
+                "Install it with `pip install sdv`."
+            )
         data = real_data if real_data is not None else self._training_frame
         if data is None or data.empty:
             raise SyntheticGeneratorError(
@@ -514,6 +519,12 @@ class SyntheticCohortGenerator:
         SyntheticGeneratorError
             If the model file does not exist or fails to load.
         """
+        if not HAS_SDV:
+            raise ImportError(
+                "The 'sdv' package is required for SyntheticCohortGenerator. "
+                "Install it with `pip install sdv`."
+            )
+
         if not self.model_path.exists():
             raise SyntheticGeneratorError(f"No saved model found at {self.model_path}")
 
