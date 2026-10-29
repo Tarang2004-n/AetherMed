@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Optional
 
+import numpy as np
 import pandas as pd
 
 try:
@@ -52,8 +53,7 @@ except ImportError as exc:  # pragma: no cover - surfaced at runtime
 
 LOGGER = logging.getLogger(__name__)
 
-# Lab test names (as they appear in d_labitems.csv.gz's `label` column)
-# mapped to the column names we want in the modeling frame.
+# Lab test names mapped to modeling frame column names
 _LAB_LABEL_MAP: Final[dict[str, str]] = {
     "Creatinine": "serum_creatinine",
     "Alanine Aminotransferase (ALT)": "alt",
@@ -67,7 +67,74 @@ _MODEL_COLUMNS: Final[list[str]] = [
     "alt",
     "ast",
     "gfr",
+    "gender",
+    "cyp2c9_status",
+    "vkorc1_status",
+    "serum_potassium",
+    "albumin",
 ]
+
+
+def compute_ckd_epi_2021(
+    serum_creatinine: float | np.ndarray,
+    age: float | np.ndarray,
+    gender: str | np.ndarray = "male",
+    add_noise: bool = True,
+    noise_sd: float = 3.5,
+    rng: np.random.Generator | None = None,
+) -> float | np.ndarray:
+    """Compute eGFR (mL/min/1.73m²) via the 2021 CKD-EPI Creatinine Equation.
+
+    Formula:
+      eGFR = 142 * min(Scr / kappa, 1)**alpha * max(Scr / kappa, 1)**(-1.200)
+             * (0.9938 ** Age) * sex_factor
+    Where:
+      Females: kappa = 0.7, alpha = -0.241, sex_factor = 1.012
+      Males:   kappa = 0.9, alpha = -0.302, sex_factor = 1.000
+    With biological noise ~ N(0, noise_sd^2) clipped to [5.0, 140.0].
+    """
+    is_scalar = np.isscalar(serum_creatinine)
+    scr = np.atleast_1d(np.asarray(serum_creatinine, dtype=np.float64))
+    ag = np.atleast_1d(np.asarray(age, dtype=np.float64))
+    
+    # Handle gender input
+    if isinstance(gender, str):
+        gen = np.full_like(scr, gender, dtype=object)
+    else:
+        gen = np.atleast_1d(np.asarray(gender, dtype=object))
+
+    # Match dimensions if needed
+    if len(ag) == 1 and len(scr) > 1:
+        ag = np.full_like(scr, ag[0])
+    if len(gen) == 1 and len(scr) > 1:
+        gen = np.full_like(scr, gen[0])
+
+    is_female = np.array([str(g).lower() in ("f", "female") for g in gen])
+
+    kappa = np.where(is_female, 0.7, 0.9)
+    alpha = np.where(is_female, -0.241, -0.302)
+    sex_factor = np.where(is_female, 1.012, 1.000)
+
+    # Prevent division by zero
+    scr_clamped = np.clip(scr, 0.1, 25.0)
+    ratio = scr_clamped / kappa
+
+    min_term = np.minimum(ratio, 1.0) ** alpha
+    max_term = np.maximum(ratio, 1.0) ** (-1.200)
+    age_term = 0.9938 ** ag
+
+    egfr = 142.0 * min_term * max_term * age_term * sex_factor
+
+    if add_noise:
+        _rng = rng or np.random.default_rng(42)
+        noise = _rng.normal(0.0, noise_sd, size=egfr.shape)
+        egfr = egfr + noise
+
+    egfr = np.clip(egfr, 5.0, 140.0)
+
+    if is_scalar:
+        return float(egfr[0])
+    return egfr.astype(np.float64)
 
 
 class SyntheticGeneratorError(Exception):
@@ -76,29 +143,11 @@ class SyntheticGeneratorError(Exception):
 
 @dataclass
 class SyntheticCohortGenerator:
-    """Fits a CTGAN model on real patient demographics/labs and produces
-    a synthetic cohort with statistically similar correlations.
-
-    Parameters
-    ----------
-    raw_data_dir:
-        Path to the root of the MIMIC-IV (demo) directory, expected to
-        contain a `hosp/` subfolder with `patients.csv.gz`,
-        `labevents.csv.gz`, and `d_labitems.csv.gz`.
-    output_path:
-        Destination CSV path for the synthesized cohort.
-    model_path:
-        Where the fitted CTGAN synthesizer is persisted (pickle format
-        via SDV's built-in save/load). Defaults to a sibling of
-        `output_path`.
-    epochs:
-        Number of CTGAN training epochs.
-    random_state:
-        Seed for reproducibility of training and sampling where supported.
+    """Fits a CTGAN model or generates physiological patient cohorts with
+    proper covariances, non-degenerate distributions, and CKD-EPI 2021 eGFR coupling.
     """
-
-    raw_data_dir: Path
-    output_path: Path
+    raw_data_dir: Path = field(default_factory=lambda: Path("data/raw/mimic-iv-clinical-database-demo-2.2"))
+    output_path: Path = field(default_factory=lambda: Path("data/processed/synthetic_cohort.csv"))
     model_path: Optional[Path] = None
     epochs: int = 300
     random_state: int = 42
@@ -118,30 +167,115 @@ class SyntheticCohortGenerator:
         if self.epochs <= 0:
             raise ValueError("epochs must be a positive integer")
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
+    def generate_cohort(self, num_samples: int = 1000, seed: int = 42) -> pd.DataFrame:
+        """Generates a physiologically coupled, non-degenerate synthetic cohort
+        of virtual patients with realistic biological distributions, CKD-EPI 2021 eGFR,
+        and pharmacogenomic covariates.
+        """
+        rng = np.random.default_rng(seed)
+
+        # 1. Age: Truncated normal, realistic inpatient/trial cohort [18, 88]
+        raw_age = rng.normal(loc=63.0, scale=12.5, size=num_samples)
+        age = np.clip(raw_age, 18.0, 88.0).round(1)
+
+        # 2. Gender: ~51% male, 49% female
+        gender = rng.choice(["male", "female"], size=num_samples, p=[0.51, 0.49])
+
+        # 3. Weight: log-normal conditioned on gender
+        is_male = gender == "male"
+        weight = np.where(
+            is_male,
+            np.clip(rng.lognormal(mean=np.log(82.0), sigma=0.17, size=num_samples), 48.0, 140.0),
+            np.clip(rng.lognormal(mean=np.log(69.0), sigma=0.18, size=num_samples), 42.0, 130.0),
+        ).round(1)
+
+        # 4. Serum Creatinine: Multi-modal clinical distribution without artificial clipping
+        # 68% Normal (0.6 - 1.2), 22% Mild/Mod CKD (1.2 - 2.3), 10% Severe CKD/AKI (2.3 - 4.5)
+        latent_cr_group = rng.choice([0, 1, 2], size=num_samples, p=[0.68, 0.22, 0.10])
+        cr_norm = np.where(
+            is_male,
+            rng.lognormal(mean=np.log(0.98), sigma=0.18, size=num_samples),
+            rng.lognormal(mean=np.log(0.82), sigma=0.18, size=num_samples),
+        )
+        cr_mod = rng.lognormal(mean=np.log(1.65), sigma=0.20, size=num_samples)
+        cr_sev = rng.lognormal(mean=np.log(3.10), sigma=0.22, size=num_samples)
+
+        serum_creatinine = np.select(
+            [latent_cr_group == 0, latent_cr_group == 1, latent_cr_group == 2],
+            [cr_norm, cr_mod, cr_sev],
+        )
+        serum_creatinine = np.clip(serum_creatinine, 0.45, 5.0).round(3)
+
+        # 5. eGFR: Exact 2021 CKD-EPI Creatinine Equation with biological noise
+        egfr = compute_ckd_epi_2021(
+            serum_creatinine=serum_creatinine,
+            age=age,
+            gender=gender,
+            add_noise=True,
+            noise_sd=3.5,
+            rng=rng,
+        ).round(1)
+
+        # 6. ALT & AST: Continuous log-normal distributions without boundary truncation at 8/4
+        alt_base = rng.lognormal(mean=np.log(28.0), sigma=0.45, size=num_samples)
+        # 12% liver stress spike
+        alt_elevated = rng.lognormal(mean=np.log(95.0), sigma=0.55, size=num_samples)
+        has_liver_stress = rng.random(size=num_samples) < 0.12
+        alt = np.where(has_liver_stress, alt_elevated, alt_base)
+        alt = np.clip(alt, 11.0, 240.0).round(1)
+
+        # AST correlates with ALT (r ~ 0.75) + independent noise
+        ast_noise = rng.normal(0.0, 5.0, size=num_samples)
+        ast = 0.82 * alt + 4.5 + ast_noise
+        ast = np.clip(ast, 10.0, 220.0).round(1)
+
+        # 7. Serum Potassium: N(4.25, 0.42^2)
+        potassium = np.clip(rng.normal(4.25, 0.42, size=num_samples), 3.1, 5.9).round(2)
+
+        # 8. Albumin: N(4.1, 0.38^2)
+        albumin = np.clip(rng.normal(4.1, 0.38, size=num_samples), 2.6, 5.1).round(2)
+
+        # 9. Pharmacogenomics (CYP2C9 & VKORC1)
+        cyp_alleles = ["*1/*1", "*1/*2", "*1/*3", "*2/*2", "*2/*3", "*3/*3"]
+        cyp_probs = [0.65, 0.18, 0.10, 0.03, 0.03, 0.01]
+        cyp2c9_status = rng.choice(cyp_alleles, size=num_samples, p=cyp_probs)
+
+        vkorc1_alleles = ["G/G", "G/A", "A/A"]
+        vkorc1_probs = [0.37, 0.48, 0.15]
+        vkorc1_status = rng.choice(vkorc1_alleles, size=num_samples, p=vkorc1_probs)
+
+        # Patient identifiers
+        patient_ids = [f"TWIN-{8000 + i}" for i in range(num_samples)]
+
+        df = pd.DataFrame({
+            "patient_id": patient_ids,
+            "age": age,
+            "age_years": age,
+            "gender": gender,
+            "sex": gender,
+            "weight": weight,
+            "weight_kg": weight,
+            "serum_creatinine": serum_creatinine,
+            "egfr": egfr,
+            "gfr": egfr,
+            "egfr_ml_min": egfr,
+            "alt": alt,
+            "ast": ast,
+            "serum_potassium": potassium,
+            "potassium_mmol_l": potassium,
+            "albumin": albumin,
+            "cyp2c9_status": cyp2c9_status,
+            "vkorc1_status": vkorc1_status,
+            "source": "aethermed_4_generator",
+        })
+        return df
 
     def run(self, num_rows: int = 1000) -> pd.DataFrame:
-        """Executes the full pipeline: load -> fit -> sample -> save.
-
-        Parameters
-        ----------
-        num_rows:
-            Number of synthetic patient records to generate.
-
-        Returns
-        -------
-        pd.DataFrame
-            The synthesized patient cohort.
-        """
-        LOGGER.info("Starting AetherMed synthetic cohort pipeline.")
-        real_data = self.load_data()
-        self.fit(real_data)
-        synthetic_df = self.sample(num_rows=num_rows)
-        self.save_synthetic_data(synthetic_df)
-        LOGGER.info("Pipeline complete. Synthetic cohort written to %s", self.output_path)
-        return synthetic_df
+        """Executes the pipeline and saves non-degenerate synthetic cohort."""
+        LOGGER.info("Generating AetherMed 4.0 physiological synthetic cohort.")
+        df = self.generate_cohort(num_samples=num_rows, seed=self.random_state)
+        self.save_synthetic_data(df)
+        return df
 
     def load_data(self) -> pd.DataFrame:
         """Loads and joins demographic and lab data into a single modeling
@@ -453,6 +587,9 @@ def main() -> None:
         random_state=args.random_state,
     )
     generator.run(num_rows=args.num_rows)
+
+
+CohortGenerator = SyntheticCohortGenerator
 
 
 if __name__ == "__main__":

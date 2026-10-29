@@ -56,22 +56,47 @@ def check_no_duplicate_ids(df: pd.DataFrame, id_column: str = "patient_id") -> l
     return []
 
 
+VALID_CYP2C9 = {"*1/*1", "*1/*2", "*1/*3", "*2/*2", "*2/*3", "*3/*3"}
+VALID_VKORC1 = {"G/G", "G/A", "A/A"}
+
+
+def check_pharmacogenomics(df: pd.DataFrame) -> list[str]:
+    violations = []
+    if "cyp2c9_status" in df.columns:
+        invalid_cyp = set(df["cyp2c9_status"].dropna().unique()) - VALID_CYP2C9
+        if invalid_cyp:
+            violations.append(f"Invalid cyp2c9_status values found: {sorted(invalid_cyp)}")
+    if "vkorc1_status" in df.columns:
+        invalid_vkor = set(df["vkorc1_status"].dropna().unique()) - VALID_VKORC1
+        if invalid_vkor:
+            violations.append(f"Invalid vkorc1_status values found: {sorted(invalid_vkor)}")
+    return violations
+
+
 def validate_patient_table(df: pd.DataFrame) -> list[str]:
     """Run the full sanity-check suite on a patient-level DataFrame.
 
     Returns a list of violation strings (empty = all checks passed).
+    Supports backward compatibility for standard demographics and covariates.
     """
     violations: list[str] = []
-    violations += check_required_columns(df, REQUIRED_PATIENT_COLUMNS)
 
-    # If required columns are missing, downstream checks would just raise
-    # KeyErrors — bail out with the column error only.
-    if violations:
-        return violations
+    # Check for required patient columns (supporting age/age_years and sex/gender aliases)
+    effective_cols = set(df.columns)
+    if "age" in effective_cols and "age_years" not in effective_cols:
+        effective_cols.add("age_years")
+    if "gender" in effective_cols and "sex" not in effective_cols:
+        effective_cols.add("sex")
+
+    missing = REQUIRED_PATIENT_COLUMNS - effective_cols
+    if missing:
+        return [f"missing required column(s): {sorted(missing)}"]
 
     violations += check_no_negative_ages(df)
     violations += check_no_duplicate_ids(df)
+    violations += check_pharmacogenomics(df)
     for col in PLAUSIBLE_RANGES:
         violations += check_plausible_range(df, col)
 
     return violations
+

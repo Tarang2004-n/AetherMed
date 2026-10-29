@@ -36,36 +36,16 @@ except ImportError as exc:  # pragma: no cover - environment guard
 # Action normalization helpers
 # --------------------------------------------------------------------------- #
 
-DOSE_MIN_MG: float = 0.0
-DOSE_MAX_MG: float = 200.0
-DOSE_CENTER_MG: float = 100.0
-DOSE_SCALE_MG: float = 100.0
+from src.rl_policy.actions import (
+    DOSE_MIN_MG,
+    DOSE_MAX_MG,
+    DOSE_CENTER_MG,
+    DOSE_SCALE_MG,
+    DRUG_DOSE_RANGES,
+    normalize_action,
+    denormalize_action,
+)
 
-
-def normalize_action(dose_mg: np.ndarray) -> np.ndarray:
-    """Map raw dose(s) in mg [0, 200] to normalized continuous actions in [-1, 1].
-
-    Args:
-        dose_mg: Raw dose value(s) in milligrams (any array shape).
-
-    Returns:
-        Normalized action(s) with the same shape, clipped to [-1.0, 1.0].
-    """
-    a_norm = (np.asarray(dose_mg, dtype=np.float32) - DOSE_CENTER_MG) / DOSE_SCALE_MG
-    return np.clip(a_norm, -1.0, 1.0).astype(np.float32)
-
-
-def denormalize_action(a_norm: np.ndarray) -> np.ndarray:
-    """Map normalized continuous action(s) in [-1, 1] back to raw dose(s) in mg [0, 200].
-
-    Args:
-        a_norm: Normalized action value(s) (any array shape).
-
-    Returns:
-        Raw dose(s) in milligrams with the same shape, clipped to [0.0, 200.0].
-    """
-    dose = np.asarray(a_norm, dtype=np.float32) * DOSE_SCALE_MG + DOSE_CENTER_MG
-    return np.clip(dose, DOSE_MIN_MG, DOSE_MAX_MG).astype(np.float32)
 
 
 # --------------------------------------------------------------------------- #
@@ -446,6 +426,27 @@ class CQLAgent:
             chosen = mean_action if deterministic else action
         self.policy.train()
         return float(chosen.cpu().numpy().flatten()[0])
+
+    def act(self, observation: np.ndarray) -> float:
+        """Alias for select_action to support standardized evaluation harness."""
+        return self.select_action(observation)
+
+    def get_dose_recommendation(
+        self,
+        state: np.ndarray,
+        drug: str = "warfarin",
+        organ_risk: Optional[float] = None,
+        deterministic: bool = True,
+    ) -> float:
+        """Computes a clinically safe recommended dose in mg for the given drug.
+        If organ_risk > 0.80, applies critical toxicity dampening to the minimum safe dose.
+        """
+        a_norm = self.select_action(state, deterministic=deterministic)
+        if organ_risk is not None and organ_risk > 0.80:
+            # Critical toxicity hold: clamp to bottom 10% of therapeutic dose
+            a_norm = -0.85
+        return float(denormalize_action(a_norm, drug=drug))
+
 
     def save(self, path: str) -> None:
         """Save policy/critic state dicts and config to a checkpoint file.

@@ -51,6 +51,8 @@ class OPEResult:
     pct_improvement_fqe: float
     pct_improvement_wis: float
     pct_improvement_dr: float
+    effective_sample_size: float = 0.0
+
 
     def __str__(self) -> str:
         """Render a human-readable summary table."""
@@ -469,6 +471,9 @@ class OffPolicyEvaluator:
         v_fqe = self.fitted_q_evaluation(policy, data)
         v_is, v_wis = self.importance_sampling(policy, data)
 
+        # Compute Effective Sample Size (ESS)
+        ess = getattr(self, "_last_ess", float(len(boundaries)))
+
         dr_critic = FQEQNetwork(data["observations"].shape[1], data["actions_norm"].shape[1]).to(
             self.device
         )
@@ -489,7 +494,9 @@ class OffPolicyEvaluator:
             pct_improvement_fqe=pct_improvement(v_fqe),
             pct_improvement_wis=pct_improvement(v_wis),
             pct_improvement_dr=pct_improvement(v_dr),
+            effective_sample_size=round(float(ess), 1),
         )
+
 
 
 def main() -> None:

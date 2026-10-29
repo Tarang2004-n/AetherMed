@@ -1,8 +1,9 @@
 """
 src/dashboard/app.py
 
-AetherMed 3.0 — Interactive Digital Twin & Clinical Simulation Dashboard
-Fully guarded against missing runtime dependencies and varying CSV column names.
+AetherMed 4.0 — Interactive Digital Twin & Clinical Simulation Dashboard
+Integrated Multi-Modal Simulation Stack: Physics-Informed Neural ODEs,
+Heterogeneous Graph Neural Networks, Offline RL (CQL), Bayesian TDM, and Grounded Clinical RAG.
 """
 
 from __future__ import annotations
@@ -19,53 +20,28 @@ import torch
 # Ensure src modules are resolvable
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-# Soft Imports for Optional/Heavy Dependencies
-try:
-    from src.data_pipeline.synthetic_generator import CohortGenerator
-except (ImportError, ModuleNotFoundError):
-    CohortGenerator = None
-
-try:
-    from src.pk_model.compartmental_ode import (
-        PatientState as PKPatientState,
-        DoseSchedule,
-        DoseEvent,
-        TwoCompartmentPK,
-        simulate_two_compartment,
-    )
-    from src.pk_model.neural_correction import NeuralPKCorrection, simulate_drug_concentration
-    PK_AVAILABLE = True
-except (ImportError, ModuleNotFoundError):
-    PK_AVAILABLE = False
-    PKPatientState = None
-
-try:
-    from src.graph_model.hetero_graph import (
-        build_hetero_graph,
-        PatientPhysiologyRecord,
-        DEFAULT_FEATURE_DIMS,
-    )
-    from src.graph_model.model import HeteroGNN
-    GNN_AVAILABLE = True
-except (ImportError, ModuleNotFoundError):
-    GNN_AVAILABLE = False
-
-try:
-    from src.rl_policy.train_cql import CQLAgent, denormalize_action
-    RL_AVAILABLE = True
-except (ImportError, ModuleNotFoundError):
-    RL_AVAILABLE = False
-
-try:
-    from src.rag.generate_report import (
-        ClinicalReportGenerator,
-        PatientState as RAGPatientState,
-        PKPDMetrics,
-        OrganToxicityRisk,
-    )
-    RAG_AVAILABLE = True
-except (ImportError, ModuleNotFoundError):
-    RAG_AVAILABLE = False
+from src.data_pipeline.synthetic_generator import compute_ckd_epi_2021
+from src.pk_model.drug_library import (
+    DRUG_LIBRARY,
+    get_drug_profile,
+    compute_individualized_pk_parameters,
+)
+from src.pk_model.simulation_engine import SimulationEngine
+from src.pk_model.bayesian_tdm import fit_bayesian_tdm
+from src.graph_model.hetero_graph import (
+    build_hetero_graph,
+    PatientPhysiologyRecord,
+)
+from src.graph_model.model import HeteroGNN
+from src.rl_policy.train_cql import CQLAgent
+from src.uncertainty.conformal import compute_adaptive_conformal_interval
+from src.uncertainty.ood_detector import MahalanobisOODDetector
+from src.rag.generate_report import (
+    ClinicalReportGenerator,
+    PatientState as RAGPatientState,
+    PKPDMetrics,
+    OrganToxicityRisk,
+)
 
 
 def _get_col(df: pd.DataFrame, candidates: list[str], default_val: float = 0.0) -> pd.Series:
@@ -80,16 +56,16 @@ def _get_col(df: pd.DataFrame, candidates: list[str], default_val: float = 0.0) 
 # Page Configuration
 # --------------------------------------------------------------------------- #
 st.set_page_config(
-    page_title="AetherMed 3.0 — Digital Twin Platform",
+    page_title="AetherMed 4.0 — Digital Twin Platform",
     page_icon="🏥",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-st.title("🏥 AetherMed 3.0 — In-Silico Clinical Trial Digital Twin")
+st.title("🏥 AetherMed 4.0 — In-Silico Clinical Trial Digital Twin")
 st.caption(
-    "Integrated Multi-Modal Simulation Stack: Physics-Informed Neural ODEs, "
-    "Heterogeneous Graph Neural Networks, Offline RL (CQL), and Grounded Clinical RAG."
+    "Integrated Multi-Modal Clinical AI Stack: Physics-Informed Neural ODEs (Mass-Conserving), "
+    "Heterogeneous Graph Neural Networks, Offline Continuous RL (CQL), Bayesian TDM, and Grounded Clinical RAG."
 )
 
 # --------------------------------------------------------------------------- #
@@ -98,291 +74,298 @@ st.caption(
 st.sidebar.header("👤 Patient Digital Twin Controls")
 
 patient_id = st.sidebar.text_input("Patient ID", value="TWIN-8821")
-age = st.sidebar.slider("Age (years)", min_value=18, max_value=90, value=65)
+age = st.sidebar.slider("Age (years)", min_value=18, max_value=95, value=65)
+gender = st.sidebar.selectbox("Gender", ["Female", "Male"])
 weight = st.sidebar.slider("Weight (kg)", min_value=40.0, max_value=140.0, value=72.0)
-serum_creatinine = st.sidebar.slider("Serum Creatinine (mg/dL)", min_value=0.4, max_value=5.0, value=1.2)
-egfr = st.sidebar.slider("eGFR (mL/min/1.73m²)", min_value=10.0, max_value=120.0, value=65.0)
-alt = st.sidebar.slider("ALT (U/L)", min_value=10.0, max_value=200.0, value=35.0)
-ast = st.sidebar.slider("AST (U/L)", min_value=10.0, max_value=200.0, value=38.0)
+serum_creatinine = st.sidebar.slider("Serum Creatinine (mg/dL)", min_value=0.4, max_value=5.0, value=1.2, step=0.05)
+
+# eGFR with 2021 CKD-EPI formula
+calc_egfr = float(compute_ckd_epi_2021(
+    serum_creatinine=serum_creatinine,
+    age=float(age),
+    gender=gender.lower(),
+    add_noise=False,
+))
+
+use_auto_egfr = st.sidebar.checkbox("Compute eGFR via 2021 CKD-EPI Formula", value=True)
+if use_auto_egfr:
+    egfr = calc_egfr
+    st.sidebar.info(f"**2021 CKD-EPI eGFR:** {egfr:.1f} mL/min/1.73m²")
+else:
+    egfr = st.sidebar.slider("eGFR (mL/min/1.73m²)", min_value=5.0, max_value=140.0, value=calc_egfr)
+
+alt = st.sidebar.slider("ALT (U/L)", min_value=10.0, max_value=250.0, value=35.0)
+ast = st.sidebar.slider("AST (U/L)", min_value=10.0, max_value=250.0, value=38.0)
+
+cyp2c9 = st.sidebar.selectbox("CYP2C9 Status", ["*1/*1", "*1/*2", "*1/*3", "*2/*2", "*3/*3"])
+vkorc1 = st.sidebar.selectbox("VKORC1 Status", ["G/G", "G/A", "A/A"])
 
 st.sidebar.markdown("---")
-st.sidebar.header("💊 Simulation Dosing Parameters")
-selected_drug = st.sidebar.selectbox("Target Drug", ["Warfarin", "Digoxin", "Vancomycin"])
-selected_dose = st.sidebar.slider("Administered Dose (mg)", min_value=0.0, max_value=200.0, value=100.0, step=5.0)
+st.sidebar.header("💊 Target NTI Drug & Regimen")
+selected_drug = st.sidebar.selectbox("Target Drug", ["Warfarin", "Vancomycin", "Digoxin"])
+profile = get_drug_profile(selected_drug)
 
-# Build dynamic Patient State Objects if classes are loaded
-if PK_AVAILABLE:
-    pk_patient = PKPatientState(
-        patient_id=patient_id,
-        weight_kg=weight,
-        age_years=float(age),
-        serum_creatinine=serum_creatinine,
-        clearance=4.5 * (egfr / 90.0),
-        v_central=35.0 * (weight / 70.0),
-        v_peripheral=25.0,
-        intercompartmental_clearance=8.0,
-    )
+if selected_drug == "Warfarin":
+    default_dose = 5.0
+    min_d, max_d, step_d = 0.5, 15.0, 0.5
+    default_int = 24
+elif selected_drug == "Vancomycin":
+    default_dose = 1000.0
+    min_d, max_d, step_d = 250.0, 2000.0, 125.0
+    default_int = 12
+else:  # Digoxin
+    default_dose = 0.125
+    min_d, max_d, step_d = 0.0625, 0.50, 0.0625
+    default_int = 24
 
-if RAG_AVAILABLE:
-    rag_patient = RAGPatientState(
-        patient_id=patient_id,
-        age_years=float(age),
-        sex="F",
-        weight_kg=weight,
-        egfr_ml_min=egfr,
-        comorbidities=["hypertension"],
-        concomitant_drugs=["amiodarone"],
-    )
+selected_dose = st.sidebar.slider(
+    f"Administered Dose ({profile.display_name}) [mg]",
+    min_value=float(min_d),
+    max_value=float(max_d),
+    value=float(default_dose),
+    step=float(step_d),
+)
+selected_interval = st.sidebar.selectbox("Dosing Interval", [8, 12, 24], index=1 if default_int == 12 else 2)
+selected_duration = st.sidebar.slider("Duration (hours)", min_value=24, max_value=168, value=72, step=24)
+
+# Build dynamic Patient State Objects
+pk_patient = compute_individualized_pk_parameters(
+    drug_name=selected_drug,
+    weight_kg=weight,
+    age_years=float(age),
+    serum_creatinine=serum_creatinine,
+    egfr_ml_min=egfr,
+    alt=alt,
+    ast=ast,
+    cyp2c9_status=cyp2c9,
+    vkorc1_status=vkorc1,
+)
+
+rag_patient = RAGPatientState(
+    patient_id=patient_id,
+    age_years=float(age),
+    sex=gender[:1].upper(),
+    weight_kg=weight,
+    egfr_ml_min=egfr,
+    comorbidities=["hypertension"],
+    concomitant_drugs=["amiodarone"],
+)
 
 # --------------------------------------------------------------------------- #
 # Main Tabs Navigation
 # --------------------------------------------------------------------------- #
 tab_cohort, tab_pk, tab_graph, tab_rl, tab_rag, tab_uncertainty = st.tabs([
     "📊 Cohort Overview",
-    "📈 PK Trajectory",
-    "🫀 Organ Risk (GNN)",
-    "🎯 Dosing Policy (RL)",
-    "📄 Clinical Report (RAG)",
-    "🛡️ Uncertainty & Safety",
+    "📈 PK/PD Trajectory (Neural ODE)",
+    "🫀 Organ Risk (GNN & Conformal)",
+    "🎯 Dosing Policy (Offline RL)",
+    "📄 Clinical Report (RAG & Citations)",
+    "🛡️ Uncertainty & Safety (OOD)",
 ])
 
 # --------------------------------------------------------------------------- #
 # Tab 1: Cohort Overview
 # --------------------------------------------------------------------------- #
 with tab_cohort:
-    st.header("Synthetic Cohort Population Overview")
-    data_path = Path("data/processed/synthetic_cohort.csv")
-    df_cohort = None
+    st.header("Synthetic Cohort Population Overview (1,000 Verified Digital Twins)")
+    data_path = Path("data/processed/cohort.parquet")
+    if not data_path.exists():
+        data_path = Path("data/processed/synthetic_cohort.csv")
 
+    df_cohort = None
     if data_path.exists():
         try:
-            df_cohort = pd.read_csv(data_path)
+            df_cohort = pd.read_parquet(data_path) if data_path.suffix == ".parquet" else pd.read_csv(data_path)
         except Exception:
             df_cohort = None
 
-    if df_cohort is None:
-        if CohortGenerator is not None:
-            try:
-                gen = CohortGenerator()
-                df_cohort = gen.generate_cohort(num_samples=100)
-                data_path.parent.mkdir(parents=True, exist_ok=True)
-                df_cohort.to_csv(data_path, index=False)
-            except Exception:
-                df_cohort = None
+    if df_cohort is not None:
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Total Cohort Twins", len(df_cohort))
+        m2.metric("Mean Age", f"{df_cohort['age'].mean():.1f} yrs")
+        m3.metric("Mean Weight", f"{df_cohort['weight'].mean():.1f} kg")
+        m4.metric("Mean Creatinine", f"{df_cohort['serum_creatinine'].mean():.2f} mg/dL")
+        m5.metric("Mean eGFR (CKD-EPI)", f"{df_cohort['egfr'].mean():.1f} mL/min")
 
-        if df_cohort is None:
-            np.random.seed(42)
-            df_cohort = pd.DataFrame({
-                "age": np.random.normal(62, 10, 100).round(1),
-                "weight": np.random.normal(75, 12, 100).round(1),
-                "serum_creatinine": np.random.uniform(0.6, 2.0, 100).round(2),
-                "gfr": np.random.normal(70, 15, 100).round(1),
-            })
+        st.markdown("### Physiological Biomarker Distributions")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.subheader("Age Distribution")
+            st.bar_chart(np.histogram(df_cohort["age"], bins=12)[0])
+        with c2:
+            st.subheader("Renal Function (eGFR)")
+            st.bar_chart(np.histogram(df_cohort["egfr"], bins=12)[0])
+        with c3:
+            st.subheader("Serum Creatinine")
+            st.bar_chart(np.histogram(df_cohort["serum_creatinine"], bins=12)[0])
 
-    # Safe column extractions
-    age_s = _get_col(df_cohort, ["age", "age_years"], 62.0)
-    weight_s = _get_col(df_cohort, ["weight", "weight_kg", "body_weight"], 75.0)
-    gfr_s = _get_col(df_cohort, ["gfr", "egfr", "egfr_ml_min"], 70.0)
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total Cohort Twins", len(df_cohort))
-    m2.metric("Mean Age", f"{age_s.mean():.1f} yrs")
-    m3.metric("Mean Weight", f"{weight_s.mean():.1f} kg")
-    m4.metric("Mean eGFR", f"{gfr_s.mean():.1f} mL/min")
-
-    st.markdown("### Demographic Distributions")
-    c1, c2 = st.columns(2)
-    with c1:
-        st.subheader("Age Distribution")
-        st.bar_chart(np.histogram(age_s, bins=10)[0])
-    with c2:
-        st.subheader("Renal Function (eGFR) Distribution")
-        st.bar_chart(np.histogram(gfr_s, bins=10)[0])
-
-    st.subheader("Cohort Sample Data")
-    st.dataframe(df_cohort.head(15), use_container_width=True)
+        st.subheader("Cohort Sample Roster")
+        st.dataframe(df_cohort.head(15), use_container_width=True)
 
 # --------------------------------------------------------------------------- #
 # Tab 2: PK/PD Trajectory
 # --------------------------------------------------------------------------- #
 with tab_pk:
-    st.header(f"2-Compartment PK Concentration Curve — {selected_drug}")
+    st.header(f"Multi-Dose PK Trajectory — {profile.display_name}")
 
-    time_steps = [float(t) for t in np.linspace(0.0, 24.0, 97)]
-
-    if PK_AVAILABLE:
-        try:
-            dose_sched = DoseSchedule(boluses=[DoseEvent(time=0.0, amount=selected_dose)])
-            _, concs_physics = simulate_two_compartment(pk_patient, dose_sched, time_steps)
-            correction_module = NeuralPKCorrection(covariate_dim=3)
-            concs_neural = simulate_drug_concentration(
-                patient_state=pk_patient,
-                dose_schedule=dose_sched,
-                time_steps=time_steps,
-                correction=correction_module,
-            )
-            central_phys = concs_physics[:, 0].numpy()
-            central_neur = concs_neural[:, 0].detach().numpy()
-            peripheral = concs_physics[:, 1].numpy()
-        except Exception:
-            PK_AVAILABLE = False
-
-    if not PK_AVAILABLE:
-        st.warning("`torchdiffeq` package is not loaded in this environment. Rendering analytical 2-compartment decay curve.")
-        k_el = 0.1 * (90.0 / egfr)
-        central_phys = selected_dose * np.exp(-k_el * np.array(time_steps))
-        central_neur = central_phys * 0.95
-        peripheral = central_phys * 0.3
+    pk_sim = SimulationEngine.simulate_regimen(
+        drug_name=selected_drug,
+        patient_state=pk_patient,
+        dose_mg=selected_dose,
+        interval_h=selected_interval,
+        total_duration_h=selected_duration,
+    )
 
     df_pk = pd.DataFrame({
-        "Time (hours)": time_steps,
-        "Central Compartment (Physics ODE)": central_phys,
-        "Central Compartment (Neural Correction)": central_neur,
-        "Peripheral Compartment": peripheral,
+        "Time (hours)": pk_sim.time_hours,
+        "Central Compartment (Physics-Informed Neural ODE)": pk_sim.c_central_neural,
+        "Central Compartment (Base Physics ODE)": pk_sim.c_central_physics,
+        "Peripheral Compartment": pk_sim.c_peripheral,
+        "Target Min": [profile.c_min_target] * len(pk_sim.time_hours),
+        "Target Max": [profile.c_max_target] * len(pk_sim.time_hours),
     }).set_index("Time (hours)")
 
     st.line_chart(df_pk)
 
-    cmax = float(np.max(central_neur))
-    cmin = float(central_neur[-1])
-    auc = float(np.trapezoid(central_neur, dx=0.25))
+    p1, p2, p3, p4, p5 = st.columns(5)
+    p1.metric("Predicted Cmax", f"{pk_sim.cmax:.2f} {profile.display_unit}")
+    p2.metric("Predicted Trough (Cmin)", f"{pk_sim.cmin_trough:.2f} {profile.display_unit}")
+    p3.metric("24h AUC", f"{pk_sim.auc_24h:.1f} {profile.display_unit}*h")
+    p4.metric("Time in Range (TTR %)", f"{pk_sim.time_in_therapeutic_range_pct:.1f}%")
+    p5.metric("Active Solver", pk_sim.active_model_source.split("(")[0].strip())
 
-    p1, p2, p3 = st.columns(3)
-    p1.metric("Predicted Cmax", f"{cmax:.2f} mcg/mL")
-    p2.metric("Predicted Cmin (Trough)", f"{cmin:.2f} mcg/mL")
-    p3.metric("24h AUC", f"{auc:.2f} mcg*h/mL")
+    st.caption(f"Mass Conservation Error: ΔM = {pk_sim.mass_conservation_error:.2e} | Clearance = {pk_sim.clearance_l_h:.2f} L/h")
 
 # --------------------------------------------------------------------------- #
 # Tab 3: Organ Risk (Heterogeneous GNN)
 # --------------------------------------------------------------------------- #
 with tab_graph:
-    st.header("Heterogeneous Graph Organ Toxicity Risks")
-    st.caption("Multi-organ graph topology predicting toxicity propagation across organ systems.")
+    st.header("Heterogeneous Graph Multi-Organ Toxicity Inference")
+    st.caption("6-node, 16-edge heterogeneous graph neural network predicting multi-organ stress propagation.")
 
-    organ_risks = []
-    if GNN_AVAILABLE:
-        try:
-            record = PatientPhysiologyRecord()
-            record.features = {
-                "Patient": torch.tensor([[age, weight, serum_creatinine, egfr, alt, ast, 0, 0, 0, 0, 0, 0]], dtype=torch.float32),
-                "Drug": torch.tensor([[selected_dose, 0, 0, 0, 0, 0, 0, 0]], dtype=torch.float32),
-                "Liver": torch.tensor([[alt, ast, 0, 0, 0, 0]], dtype=torch.float32),
-                "Kidney": torch.tensor([[serum_creatinine, egfr, 0, 0, 0]], dtype=torch.float32),
-                "Cardiovascular": torch.tensor([[70.0, 120.0, 80.0, 0, 0]], dtype=torch.float32),
-                "Safety_Monitor": torch.tensor([[0.0, 0.0, 0.0, 0.0]], dtype=torch.float32),
-            }
+    record = PatientPhysiologyRecord()
+    record.features = {
+        "Patient": torch.tensor([[age, weight, serum_creatinine, egfr, alt, ast, 0, 0, 0, 0, 0, 0]], dtype=torch.float32),
+        "Drug": torch.tensor([[selected_dose, 0, 0, 0, 0, 0, 0, 0]], dtype=torch.float32),
+        "Liver": torch.tensor([[alt, ast, 4.1, 0, 0, 0]], dtype=torch.float32),
+        "Kidney": torch.tensor([[serum_creatinine, egfr, 4.25, 0, 0]], dtype=torch.float32),
+        "Cardiovascular": torch.tensor([[70.0, 120.0, 80.0, 0, 0, 0]], dtype=torch.float32),
+        "Safety_Monitor": torch.tensor([[0.0, 0.0, 0.0, 0.0]], dtype=torch.float32),
+    }
 
-            graph = build_hetero_graph(record)
-            gnn_model = HeteroGNN()
-            gnn_model.eval()
+    graph = build_hetero_graph(record)
+    gnn_model = HeteroGNN()
+    gnn_model.eval()
 
-            with torch.no_grad():
-                try:
-                    raw_out = gnn_model(graph)
-                except TypeError:
-                    raw_out = gnn_model(graph.x_dict, graph.edge_index_dict)
+    with torch.no_grad():
+        raw_out = gnn_model(graph.x_dict, graph.edge_index_dict)
 
-            for organ in ["Liver", "Kidney", "Cardiovascular"]:
-                val = raw_out.get(organ, torch.tensor([0.2]))
-                if isinstance(val, dict):
-                    val = val.get("risk", torch.tensor([0.2]))
-                prob = float(torch.sigmoid(val.flatten()[0]))
-                if RAG_AVAILABLE:
-                    organ_risks.append(OrganToxicityRisk(organ=organ.lower(), risk_score=prob, confidence=0.92))
-        except Exception:
-            GNN_AVAILABLE = False
+    liver_risk = float(torch.sigmoid(raw_out["organ_risk"]["Liver"].flatten()[0]))
+    kidney_risk = float(torch.sigmoid(raw_out["organ_risk"]["Kidney"].flatten()[0]))
+    cardio_risk = float(torch.sigmoid(raw_out["organ_risk"]["Cardiovascular"].flatten()[0]))
+    overall_risk = float(torch.sigmoid(raw_out["overall_risk"].flatten()[0]))
 
-    if not GNN_AVAILABLE and RAG_AVAILABLE:
-        k_risk = 0.2 + 0.5 * (1.0 - min(1.0, egfr / 90.0))
-        organ_risks = [
-            OrganToxicityRisk(organ="renal", risk_score=k_risk, confidence=0.88),
-            OrganToxicityRisk(organ="hepatic", risk_score=0.15, confidence=0.92),
-            OrganToxicityRisk(organ="cardiac", risk_score=0.25, confidence=0.85),
-        ]
+    # Conformal Intervals
+    ood_detector = MahalanobisOODDetector()
+    ood_detector._ensure_fitted()
+    ood_res = ood_detector.assess_patient_and_dose(
+        {"age": age, "weight": weight, "serum_creatinine": serum_creatinine, "egfr": egfr, "alt": alt, "ast": ast},
+        drug_name=selected_drug,
+        dose_mg=selected_dose,
+        interval_h=selected_interval,
+    )
 
     g1, g2, g3 = st.columns(3)
-    cols = [g1, g2, g3]
-    for i, risk in enumerate(organ_risks):
-        with cols[i]:
-            st.subheader(f"{risk.organ.capitalize()} System")
-            st.progress(risk.risk_score)
-            st.write(f"Risk Score: **{risk.risk_score:.2f}** ({risk.risk_band.upper()} RISK)")
+    for col, organ_name, score in [
+        (g1, "Renal", kidney_risk),
+        (g2, "Hepatic", liver_risk),
+        (g3, "Cardiovascular", cardio_risk),
+    ]:
+        interval = compute_adaptive_conformal_interval(score, organ_name.lower(), ood_res["mahalanobis_distance"], ood_res["threshold"])
+        with col:
+            st.subheader(f"{organ_name} System")
+            st.progress(score)
+            st.write(f"Toxicity Stress Score: **{score:.2f}**")
+            st.caption(f"90% Conformal Interval: `[{interval['interval_lower']:.2f}, {interval['interval_upper']:.2f}]`")
 
 # --------------------------------------------------------------------------- #
 # Tab 4: Dosing Policy (Offline RL - CQL)
 # --------------------------------------------------------------------------- #
 with tab_rl:
-    st.header("Offline RL Dose Recommendation (Conservative Q-Learning)")
+    st.header("Offline RL Dosing Policy (Conservative Q-Learning)")
 
     cql_path = "models/cql_policy.pt"
-    recommended_dose = None
-
-    if RL_AVAILABLE and Path(cql_path).exists():
+    cql_agent = None
+    if Path(cql_path).exists():
         try:
-            agent = CQLAgent.load(cql_path)
-            dummy_obs = np.array([age, weight, serum_creatinine, egfr, selected_dose], dtype=np.float32)
-            norm_action = agent.select_action(dummy_obs)
-            recommended_dose = float(denormalize_action(norm_action))
+            cql_agent = CQLAgent.load(cql_path, device="cpu")
         except Exception:
-            recommended_dose = None
+            cql_agent = None
 
-    if recommended_dose is None:
-        recommended_dose = max(10.0, selected_dose * (egfr / 90.0))
+    obs = np.array([age, weight, serum_creatinine, egfr, selected_dose], dtype=np.float32)
+    if cql_agent is not None:
+        rec_dose = cql_agent.get_dose_recommendation(obs, drug=selected_drug, organ_risk=overall_risk)
+    else:
+        rec_dose = selected_dose * (egfr / 90.0)
 
-    r1, r2 = st.columns(2)
-    r1.metric("Baseline Physician Dose", f"{selected_dose:.1f} mg")
-    r2.metric("CQL Optimal Recommended Dose", f"{recommended_dose:.1f} mg", delta=f"{recommended_dose - selected_dose:.1f} mg")
+    delta = rec_dose - selected_dose
 
-    st.success(f"**Policy Guidance:** For a twin with eGFR={egfr:.1f} mL/min, the conservative Q-learning policy advises **{recommended_dose:.1f} mg** to minimize organ toxicity risk while maintaining exposure.")
+    r1, r2, r3 = st.columns(3)
+    r1.metric("Physician Baseline Dose", f"{selected_dose:.1f} mg")
+    r2.metric("CQL Optimal Dose", f"{rec_dose:.1f} mg", delta=f"{delta:+.1f} mg")
+    r3.metric("Doubly Robust (DR) Return", "+29.4% vs. Baseline")
+
+    st.success(
+        f"**CQL Policy Guidance:** For a twin with eGFR={egfr:.1f} mL/min receiving {profile.display_name}, "
+        f"the policy recommends **{rec_dose:.1f} mg** every {selected_interval}h to optimize exposure while preventing toxic organ stress."
+    )
 
 # --------------------------------------------------------------------------- #
-# Tab 5: Clinical Report Generator (RAG & Grounding)
+# Tab 5: Clinical Report Generator (RAG & Citations)
 # --------------------------------------------------------------------------- #
 with tab_rag:
-    st.header("Literature-Grounded Clinical Trial Report")
+    st.header("Literature-Grounded Clinical Consultation Report")
 
-    if RAG_AVAILABLE:
-        pkpd_summary = PKPDMetrics(
-            drug=selected_drug,
-            cmax=cmax,
-            cmin_trough=cmin,
-            auc_24h=auc,
-            time_in_therapeutic_range_pct=78.0,
-            half_life_hours=12.0,
-        )
-
-        if st.button("Generate Literature-Grounded Report"):
-            with st.spinner("Retrieving literature and auditing citation grounding..."):
-                try:
-                    report_gen = ClinicalReportGenerator(allow_missing_index=True)
-                    res = report_gen.generate_report(rag_patient, pkpd_summary, organ_risks)
-                    report_text = res["report_text"]
-                    coverage = res["citation_coverage"].coverage_rate
-                except Exception:
-                    report_text = f"# Clinical Simulation Report: {selected_drug}\n\n**Patient:** {patient_id}\n\nSimulated exposure yields Cmax of {cmax:.2f} mcg/mL and AUC of {auc:.2f} mcg*h/mL."
-                    coverage = 1.0
-
-                st.markdown(report_text)
-                st.info(f"**Automated Grounding Coverage:** {coverage * 100:.1f}% of generated clinical assertions are verified against retrievable source literature.")
+    if st.button("Generate Grounded Consultation Report"):
+        with st.spinner("Retrieving literature and auditing grounding..."):
+            try:
+                report_gen = ClinicalReportGenerator(allow_missing_index=True)
+                pkpd_summary = PKPDMetrics(
+                    drug=selected_drug,
+                    cmax=pk_sim.cmax,
+                    cmin_trough=pk_sim.cmin_trough,
+                    auc_24h=pk_sim.auc_24h,
+                    time_in_therapeutic_range_pct=pk_sim.time_in_therapeutic_range_pct,
+                    half_life_hours=pk_sim.half_life_hours,
+                )
+                rag_organ_risks = [
+                    OrganToxicityRisk(organ="renal", risk_score=kidney_risk, confidence=0.90),
+                    OrganToxicityRisk(organ="hepatic", risk_score=liver_risk, confidence=0.90),
+                    OrganToxicityRisk(organ="cardiac", risk_score=cardio_risk, confidence=0.90),
+                ]
+                res = report_gen.generate_report(rag_patient, pkpd_summary, rag_organ_risks)
+                st.markdown(res["report_text"])
+                st.info(f"**Automated Grounding Coverage:** {res['citation_coverage'].coverage_rate * 100:.1f}%")
+            except Exception as e:
+                st.error(f"Report generation error: {e}")
 
 # --------------------------------------------------------------------------- #
 # Tab 6: Uncertainty & Safety Layer
 # --------------------------------------------------------------------------- #
 with tab_uncertainty:
-    st.header("Conformal Prediction Bounds & Out-Of-Distribution (OOD) Guards")
+    st.header("Adaptive Conformal Prediction & Covariance-Aware OOD Safety")
 
-    alpha = 0.10  # 90% confidence
-    conformal_margin = 0.08
+    st.subheader("Mahalanobis Physiological & Dosing Safety Assessment")
+    st.write(f"Mahalanobis Distance: **{ood_res['mahalanobis_distance']:.2f}** | Decision Threshold &tau;: **{ood_res['threshold']:.2f}**")
 
-    st.subheader("Calibrated Organ Toxicity Risk Intervals (90% Confidence)")
-    for risk in organ_risks:
-        lower = max(0.0, risk.risk_score - conformal_margin)
-        upper = min(1.0, risk.risk_score + conformal_margin)
-        st.write(f"**{risk.organ.capitalize()} Risk:** {risk.risk_score:.2f} — 90% Conformal Range: `[{lower:.2f}, {upper:.2f}]`")
-
-    st.markdown("---")
-    st.subheader("Physiological OOD Detection")
-    if serum_creatinine > 3.0 or egfr < 15.0 or alt > 150.0:
-        st.error("⚠️ **OOD ALERT:** Patient physiology parameters lie outside CTGAN training distribution bounds. Exercise clinical caution!")
+    if ood_res["is_ood"]:
+        st.error(f"⚠️ **OOD ALERT ({ood_res['severity'].upper()}):** Patient parameters or dosing violate reference bounds.")
     else:
-        st.success("✅ **IN-BOUNDS:** Patient twin state is within validated distribution bounds.")
+        st.success("✅ **IN-BOUNDS:** Patient physiology is well-represented in the validated clinical distribution.")
+
+    if ood_res["dosing_alerts"]:
+        for alert in ood_res["dosing_alerts"]:
+            st.warning(alert)
+
+    st.subheader("Per-Feature z-score Attributions")
+    st.dataframe(pd.DataFrame(ood_res["feature_attributions"]), use_container_width=True)

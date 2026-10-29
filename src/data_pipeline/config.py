@@ -49,9 +49,20 @@ CHEMBL_TARGET_DRUGS = {
 # --- Sanity-check bounds used by schema validation (Phase 1 tests) -----
 PLAUSIBLE_RANGES = {
     "age_years": (0, 110),
+    "age": (0, 110),
     "creatinine_mg_dl": (0.1, 20.0),
+    "serum_creatinine": (0.1, 20.0),
+    "weight_kg": (20.0, 250.0),
+    "weight": (20.0, 250.0),
+    "gfr": (1.0, 200.0),
+    "egfr": (1.0, 200.0),
+    "egfr_ml_min": (1.0, 200.0),
+    "alt": (2.0, 1000.0),
+    "ast": (2.0, 1000.0),
     "potassium_mmol_l": (1.5, 9.0),
+    "serum_potassium": (1.5, 9.0),
     "sodium_mmol_l": (100, 180),
+    "albumin": (1.0, 7.0),
     "heart_rate_bpm": (20, 250),
     "systolic_bp_mmhg": (40, 260),
 }

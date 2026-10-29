@@ -1,18 +1,45 @@
+# Python Virtual Environments
 venv/
 .venv/
 env/
+
+# Python Cache
 __pycache__/
 *.pyc
 *.pyo
+*.pyd
+
+# Environment Variables & Secrets
 .env
-data/raw/
-data/processed/
-*.csv
-*.sqlite3
-*.pt
-*.pth
-*.bin
+.env.local
+.env.*.local
+
+# IDEs & OS metadata
 .vscode/
 .idea/
 .DS_Store
-.DS_Store
+
+# Data & Models (ignore large/raw dumps, keep lightweight deployable assets)
+data/raw/
+data/processed/*.npz
+data/processed/rl_trajectories/
+data/processed/ctgan_cohort_model.pkl
+
+# Keep essential lightweight pre-built artifacts for out-of-the-box deployment (<2MB total)
+!data/processed/cohort.parquet
+!data/processed/synthetic_cohort.csv
+!data/processed/chroma_db/
+!data/processed/chroma_db/**
+!models/
+!models/cql_policy.pt
+
+# Node / Next.js Frontend
+node_modules/
+frontend/node_modules/
+.next/
+frontend/.next/
+frontend/out/
+build/
+dist/
+*.tsbuildinfo
+next-env.d.ts
