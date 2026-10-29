@@ -94,10 +94,14 @@ async def lifespan(app: FastAPI):
     if not cohort_path.exists():
         cohort_path = PROJECT_ROOT / "data" / "processed" / "synthetic_cohort.csv"
 
-    if cohort_path.suffix == ".parquet":
-        df_cohort = pd.read_parquet(cohort_path)
-    else:
-        df_cohort = pd.read_csv(cohort_path)
+    try:
+        if cohort_path.suffix == ".parquet":
+            df_cohort = pd.read_parquet(cohort_path)
+        else:
+            df_cohort = pd.read_csv(cohort_path)
+    except Exception as e:
+        print(f"Warning reading parquet ({e}), falling back to synthetic_cohort.csv")
+        df_cohort = pd.read_csv(PROJECT_ROOT / "data" / "processed" / "synthetic_cohort.csv")
     STATE["cohort"] = df_cohort
     print(f"Loaded Virtual Cohort: {len(df_cohort)} digital twins.")
 
