@@ -21,6 +21,7 @@ import pandas as pd
 import torch
 from fastapi import FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 # Ensure project root is in sys.path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -135,10 +136,16 @@ async def lifespan(app: FastAPI):
 
     # 6. Initialize RAG Report Generator and check ChromaDB
     try:
-        report_generator = ClinicalReportGenerator(allow_missing_index=True)
+        chroma_dir = PROJECT_ROOT / "data" / "processed" / "chroma_db"
+        report_generator = ClinicalReportGenerator(
+            persist_dir=chroma_dir,
+            allow_missing_index=True,
+        )
+        # Pre-warm embedding model so initial simulation requests do not stall
+        report_generator._embedder._load()
         STATE["report_generator"] = report_generator
         chroma_col = get_chroma_collection(
-            persist_dir=PROJECT_ROOT / "data" / "processed" / "chroma_db",
+            persist_dir=chroma_dir,
             collection_name=DEFAULT_COLLECTION_NAME,
         )
         STATE["chroma_count"] = chroma_col.count()
@@ -797,6 +804,16 @@ async def simulate_population_trial(trial_filter: TrialFilter):
         toxicity_relative_reduction_pct=tox_rel_reduction,
         population_pk_summary=pop_pk_summary,
         patient_outcomes_sample=outcomes_sample,
+    )
+
+
+# Serve pre-built static Next.js frontend in unified production deployments
+FRONTEND_OUT_DIR = PROJECT_ROOT / "frontend" / "out"
+if FRONTEND_OUT_DIR.is_dir():
+    app.mount(
+        "/",
+        StaticFiles(directory=str(FRONTEND_OUT_DIR), html=True),
+        name="frontend",
     )
 
 
